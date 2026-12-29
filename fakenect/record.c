@@ -29,6 +29,10 @@
 #include "parson.h"
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+#include <ctype.h>
 #include <stdio.h>
 #include <signal.h>
 #include <string.h>
@@ -49,6 +53,10 @@ char *rgb_name = 0;
 
 FILE *depth_stream=0;
 FILE *rgb_stream=0;
+#ifndef _WIN32
+pid_t depth_pid = -1;
+pid_t rgb_pid = -1;
+#endif
 
 void dump_depth(FILE *fp, void *data, int data_size)
 {
@@ -64,13 +72,19 @@ void dump_rgb(FILE *fp, void *data, int data_size)
 
 FILE *open_dump(char type, double cur_time, uint32_t timestamp, int data_size, const char *extension)
 {
-	char *fn = malloc(strlen(out_dir) + 50);
-	sprintf(fn, "%c-%f-%u.%s", type, cur_time, timestamp, extension);
+	size_t fn_size = strlen(out_dir) + strlen(extension) + 64;
+	char *fn = malloc(fn_size);
+	if (!fn) {
+		printf("Error: Out of memory\n");
+		exit(1);
+	}
+	snprintf(fn, fn_size, "%c-%f-%u.%s", type, cur_time, timestamp, extension);
 	fprintf(index_fp, "%s\n", fn);
-	sprintf(fn, "%s/%c-%f-%u.%s", out_dir, type, cur_time, timestamp, extension);
+	snprintf(fn, fn_size, "%s/%c-%f-%u.%s", out_dir, type, cur_time, timestamp, extension);
 	FILE* fp = fopen(fn, "wb");
 	if (!fp) {
 		printf("Error: Cannot open file [%s]\n", fn);
+		free(fn);
 		exit(1);
 	}
 	printf("%s\n", fn);
@@ -78,15 +92,117 @@ FILE *open_dump(char type, double cur_time, uint32_t timestamp, int data_size, c
 	return fp;
 }
 
-FILE *open_ffmpeg(char *output_filename)
+#ifndef _WIN32
+FILE *open_ffmpeg(char *output_filename, pid_t *out_pid)
 {
+	const char *opts_src = ffmpeg_opts ? ffmpeg_opts : "-aspect 4:3 -r 20 -vcodec msmpeg4 -b 30000k";
+	char *opts_copy = strdup(opts_src);
+	if (!opts_copy) {
+		printf("Error: Out of memory\n");
+		exit(1);
+	}
+
+	char size_arg[32];
+	snprintf(size_arg, sizeof(size_arg), "%dx%d", FREENECT_FRAME_W, FREENECT_FRAME_H);
+
+	char *safe_out = output_filename;
+	char *prefixed_out = NULL;
+	if (output_filename[0] == '-') {
+		size_t out_len = strlen(output_filename) + 3;
+		prefixed_out = malloc(out_len);
+		if (!prefixed_out) {
+			free(opts_copy);
+			printf("Error: Out of memory\n");
+			exit(1);
+		}
+		snprintf(prefixed_out, out_len, "./%s", output_filename);
+		safe_out = prefixed_out;
+	}
+
+	char *argv[128];
+	int argc = 0;
+	argv[argc++] = "ffmpeg";
+	argv[argc++] = "-pix_fmt";
+	argv[argc++] = "rgb24";
+	argv[argc++] = "-s";
+	argv[argc++] = size_arg;
+	argv[argc++] = "-f";
+	argv[argc++] = "rawvideo";
+	argv[argc++] = "-i";
+	argv[argc++] = "/dev/stdin";
+
+	char *p = opts_copy;
+	while (*p && argc < 126) {
+		while (*p && isspace((unsigned char)*p))
+			p++;
+		if (!*p)
+			break;
+		argv[argc++] = p;
+		while (*p && !isspace((unsigned char)*p))
+			p++;
+		if (*p)
+			*p++ = '\0';
+	}
+	argv[argc++] = safe_out;
+	argv[argc] = NULL;
+
+	int pipefd[2];
+	if (pipe(pipefd) != 0) {
+		free(prefixed_out);
+		free(opts_copy);
+		printf("Error: Cannot create pipe for ffmpeg\n");
+		exit(1);
+	}
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(pipefd[0]);
+		close(pipefd[1]);
+		free(prefixed_out);
+		free(opts_copy);
+		printf("Error: Cannot fork for ffmpeg\n");
+		exit(1);
+	}
+	if (pid == 0) {
+		close(pipefd[1]);
+		if (dup2(pipefd[0], STDIN_FILENO) < 0)
+			_exit(127);
+		close(pipefd[0]);
+		execvp("ffmpeg", argv);
+		_exit(127);
+	}
+
+	close(pipefd[0]);
+	free(prefixed_out);
+	free(opts_copy);
+
+	FILE *proc = fdopen(pipefd[1], "w");
+	if (!proc) {
+		close(pipefd[1]);
+		waitpid(pid, NULL, 0);
+		printf("Error: Cannot open ffmpeg stream\n");
+		exit(1);
+	}
+	if (out_pid)
+		*out_pid = pid;
+	return proc;
+}
+#else
+FILE *open_ffmpeg(char *output_filename, int *out_pid)
+{
+	(void)out_pid;
 	char cmd[1024];
 
 	if (ffmpeg_opts==0)
 		ffmpeg_opts = "-aspect 4:3 -r 20 -vcodec msmpeg4 -b 30000k";
 
+	if (strpbrk(ffmpeg_opts, "&|;<>`$\n\r") || strpbrk(output_filename, "&|;<>`$\n\r")) {
+		printf("Error: Disallowed shell metacharacters in ffmpeg arguments\n");
+		exit(1);
+	}
+
 	snprintf(cmd, 1024, "ffmpeg -pix_fmt rgb24 -s %dx%d -f rawvideo "
-			 "-i /dev/stdin %s %s",
+			 "-i /dev/stdin %s \"%s\"",
              FREENECT_FRAME_W, FREENECT_FRAME_H,
              ffmpeg_opts, output_filename);
 
@@ -100,6 +216,7 @@ FILE *open_ffmpeg(char *output_filename)
 
 	return proc;
 }
+#endif
 
 void dump(char type, uint32_t timestamp, void *data, int data_size)
 {
@@ -135,13 +252,15 @@ void dump_ffmpeg_24(FILE *stream, uint32_t timestamp, void *data,
 void dump_ffmpeg_pad16(FILE *stream, uint32_t timestamp, void *data,
 					   int data_size)
 {
+	if (data_size <= 0)
+		return;
 	unsigned int z = 0;
 	uint16_t* data_ptr = (uint16_t*)data;
-	uint16_t* end = data_ptr + data_size;
+	uint16_t* end = data_ptr + ((size_t)data_size / sizeof(uint16_t));
 	while (data_ptr < end) {
 		z = *data_ptr;
 		fwrite(((char*)(&z)), 3, 1, stream);
-		data_ptr += 2;
+		data_ptr += 1;
 	}
 }
 
@@ -188,8 +307,13 @@ void rgb_cb_ffmpeg(freenect_device *dev, void *rgb, uint32_t timestamp)
 
 void init_ffmpeg_streams()
 {
-	depth_stream = open_ffmpeg(depth_name);
-	rgb_stream = open_ffmpeg(rgb_name);
+#ifndef _WIN32
+	depth_stream = open_ffmpeg(depth_name, &depth_pid);
+	rgb_stream = open_ffmpeg(rgb_name, &rgb_pid);
+#else
+	depth_stream = open_ffmpeg(depth_name, NULL);
+	rgb_stream = open_ffmpeg(rgb_name, NULL);
+#endif
 }
 
 void print_mode(const char *name, freenect_frame_mode mode) {
@@ -364,17 +488,27 @@ int main(int argc, char **argv)
 	if (use_ffmpeg) {
 		FILE *f;
 
-		char *index_fn = malloc(strlen(out_dir) + 50);
-		sprintf(index_fn, "%s-index.txt", out_dir);
+		size_t index_fn_size = strlen(out_dir) + 50;
+		char *index_fn = malloc(index_fn_size);
+		if (!index_fn)
+			return 1;
+		snprintf(index_fn, index_fn_size, "%s-index.txt", out_dir);
 		index_fp = open_index(index_fn);
 		free(index_fn);
 		if (!index_fp)
 			return 1;
 
-		depth_name = malloc(strlen(out_dir) + 50);
-		rgb_name = malloc(strlen(out_dir) + 50);
-		sprintf(depth_name, "%s-depth.avi", out_dir);
-		sprintf(rgb_name, "%s-rgb.avi", out_dir);
+		size_t name_size = strlen(out_dir) + 50;
+		depth_name = malloc(name_size);
+		rgb_name = malloc(name_size);
+		if (!depth_name || !rgb_name) {
+			free(depth_name);
+			free(rgb_name);
+			fclose(index_fp);
+			return 1;
+		}
+		snprintf(depth_name, name_size, "%s-depth.avi", out_dir);
+		snprintf(rgb_name, name_size, "%s-rgb.avi", out_dir);
 
 		f = fopen(depth_name, "r");
 		if (f) {
@@ -386,15 +520,26 @@ int main(int argc, char **argv)
 		f = fopen(rgb_name, "r");
 		if (f) {
 			printf("Error: %s already exists, to avoid overwriting "
-				   "use a different name.\n", depth_name);
+				   "use a different name.\n", rgb_name);
 			fclose(f);
 			exit(1);
 		}
 		init();
 		free(depth_name);
 		free(rgb_name);
-		if (depth_stream) fclose(depth_stream);
-		if (rgb_stream) fclose(rgb_stream);
+#ifndef _WIN32
+		if (depth_stream) {
+			fclose(depth_stream);
+			if (depth_pid > 0) waitpid(depth_pid, NULL, 0);
+		}
+		if (rgb_stream) {
+			fclose(rgb_stream);
+			if (rgb_pid > 0) waitpid(rgb_pid, NULL, 0);
+		}
+#else
+		if (depth_stream) _pclose(depth_stream);
+		if (rgb_stream) _pclose(rgb_stream);
+#endif
 		fclose(index_fp);
 	} else {
 #ifdef _WIN32
@@ -402,12 +547,14 @@ int main(int argc, char **argv)
 #else
 		mkdir(out_dir, S_IRWXU | S_IRWXG | S_IRWXO);
 #endif
-		char *fn = malloc(strlen(out_dir) + 50);
-		sprintf(fn, "%s/INDEX.txt", out_dir);
+		size_t fn_size = strlen(out_dir) + 50;
+		char *fn = malloc(fn_size);
+		if (!fn)
+			return 1;
+		snprintf(fn, fn_size, "%s/INDEX.txt", out_dir);
 		index_fp = open_index(fn);
 		free(fn);
 		if (!index_fp) {
-			fclose(index_fp);
 			return 1;
 		}
 

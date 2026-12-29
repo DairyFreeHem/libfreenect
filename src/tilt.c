@@ -67,6 +67,7 @@ int get_reply(libusb_device_handle* dev, freenect_context *ctx){
 		FN_ERROR("get_reply(): libusb_bulk_transfer failed: %s (transferred = %d)\n", libusb_error_name(res), transferred);
 	} else if (transferred != 12) {
 		FN_ERROR("get_reply(): weird - got %d bytes (expected 12)\n", transferred);
+		res = -1;
 	} else {
 		fn_alt_motor_reply reply;
 		memcpy(&reply, buffer, sizeof(reply));
@@ -115,7 +116,7 @@ int update_tilt_state_alt(freenect_device *dev)
 	cmd.arg1 = fn_le32(0x68); // 104.  Incidentally, the number of bytes that we expect in the reply.
 	cmd.cmd = fn_le32(0x8032);
     
-	unsigned char buffer[256];
+	unsigned char buffer[256] = {0};
 	memcpy(buffer, &cmd, 16);
     
 	res = libusb_bulk_transfer(dev->usb_audio.dev, 0x01, buffer, 16, &transferred, 250);
@@ -136,6 +137,12 @@ int update_tilt_state_alt(freenect_device *dev)
 		int32_t z;
 		int32_t tilt;
 	} accel_and_tilt;
+
+	if (transferred < (int)(16 + sizeof(accel_and_tilt)))
+	{
+		FN_ERROR("update_tilt_state_alt(): short bulk transfer (%d bytes)\n", transferred);
+		return -1;
+	}
 
 	memcpy(&accel_and_tilt, buffer + 16, sizeof(accel_and_tilt));
 	FN_SPEW("Accelerometer state: X == %d \t Y == %d \t Z == %d \t Tilt == %d\n", accel_and_tilt.x, accel_and_tilt.y, accel_and_tilt.z, accel_and_tilt.tilt);

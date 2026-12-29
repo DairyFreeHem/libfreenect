@@ -128,9 +128,11 @@ static void iso_in_callback(freenect_device *dev, uint8_t *pkt, int len) {
 				break;
 			default:
 				FN_ERROR("audio: invalid channel in iso IN packet: %d\n", block->channel);
-				break;
+				return;
 		}
-		dev->audio.last_seen_window[block->channel-1] = block->window;
+		if (block->channel >= 1 && block->channel <= 10) {
+			dev->audio.last_seen_window[block->channel-1] = block->window;
+		}
 
 	} else if (len == 60) { // Then this is the uninterpreted signalling information
 
@@ -154,16 +156,29 @@ int freenect_start_audio(freenect_device* dev) {
 		return -1;
 
 	// Allocate buffers
-	dev->audio.audio_out_ring = (freenect_sample_51*)malloc(256 * sizeof(freenect_sample_51));
-	memset(dev->audio.audio_out_ring, 0, 256 * sizeof(freenect_sample_51));
-	dev->audio.cancelled_buffer = (int16_t*)malloc(256*sizeof(int16_t));
-	memset(dev->audio.cancelled_buffer, 0, 256*sizeof(int16_t));
+	dev->audio.audio_out_ring = (freenect_sample_51*)calloc(256, sizeof(freenect_sample_51));
+	dev->audio.cancelled_buffer = (int16_t*)calloc(256, sizeof(int16_t));
 	int i;
 	for(i = 0; i < 4; i++) {
-		dev->audio.mic_buffer[i] = (int32_t*)malloc(256*sizeof(int32_t));
-		memset(dev->audio.mic_buffer[i], 0, 256*sizeof(int32_t));
+		dev->audio.mic_buffer[i] = (int32_t*)calloc(256, sizeof(int32_t));
 	}
-	dev->audio.in_unknown = malloc(48); // amount of data in small transfer
+	dev->audio.in_unknown = calloc(1, 48); // amount of data in small transfer
+	if (!dev->audio.audio_out_ring || !dev->audio.cancelled_buffer || !dev->audio.in_unknown ||
+	    !dev->audio.mic_buffer[0] || !dev->audio.mic_buffer[1] ||
+	    !dev->audio.mic_buffer[2] || !dev->audio.mic_buffer[3]) {
+		FN_ERROR("audio: failed to allocate audio buffers\n");
+		free(dev->audio.audio_out_ring);
+		free(dev->audio.cancelled_buffer);
+		free(dev->audio.in_unknown);
+		for (i = 0; i < 4; i++) {
+			free(dev->audio.mic_buffer[i]);
+			dev->audio.mic_buffer[i] = NULL;
+		}
+		dev->audio.audio_out_ring = NULL;
+		dev->audio.cancelled_buffer = NULL;
+		dev->audio.in_unknown = NULL;
+		return -1;
+	}
 
 	// Set initial parameter values
 	dev->audio.ring_reader_idx = 0;
@@ -183,16 +198,30 @@ int freenect_start_audio(freenect_device* dev) {
 	res = fnusb_start_iso(&dev->usb_audio, &dev->audio_in_isoc, iso_in_callback, 0x82, NUM_XFERS, PKTS_PER_XFER, 524);
 	if (res < 0) {
 		FN_ERROR("audio: failed to start isochronous IN stream: %d\n", res);
-		return res;
+		goto fail_alloc;
 	}
 	res = fnusb_start_iso(&dev->usb_audio, &dev->audio_out_isoc, iso_out_callback, 0x02, NUM_XFERS, PKTS_PER_XFER, 76);
 	if (res < 0) {
 		FN_ERROR("audio: failed to start isochronous OUT stream: %d\n", res);
-		return res;
+		fnusb_stop_iso(&dev->usb_audio, &dev->audio_in_isoc);
+		goto fail_alloc;
 	}
 
 	dev->audio.running = 1;
 	return 0;
+
+fail_alloc:
+	free(dev->audio.audio_out_ring);
+	free(dev->audio.cancelled_buffer);
+	free(dev->audio.in_unknown);
+	for (i = 0; i < 4; i++) {
+		free(dev->audio.mic_buffer[i]);
+		dev->audio.mic_buffer[i] = NULL;
+	}
+	dev->audio.audio_out_ring = NULL;
+	dev->audio.cancelled_buffer = NULL;
+	dev->audio.in_unknown = NULL;
+	return res;
 }
 
 int freenect_stop_audio(freenect_device* dev) {

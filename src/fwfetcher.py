@@ -155,7 +155,7 @@ def dump_png(infile, pnglen, maxlen, pngid):
             buf = infile.read(pnglen)
             print("Writing PNG file", outname)
             with open(outname, "wb") as outfile:
-                print(buf, end=' ', file=outfile)
+                outfile.write(buf)
     else:
         print("PNG image %s too large (%i instead of maximal %i bytes), "
               "file not written." % (pngid, pnglen, maxlen))
@@ -234,14 +234,7 @@ def check_sha1(sha1, entry, infile, start, end):
     if found_digest == sha1:
         return ret + "ok (" + found_sha1.hexdigest() + ")"
     else:
-        hexdig = ""
-        for i in sha1:
-            if ord(i) < 10:
-                val = "0"
-            else:
-                val = ""
-            val += hex(ord(i))[2:]
-            hexdig += val
+        hexdig = "".join("%02x" % (b if isinstance(b, int) else ord(b)) for b in sha1)
         return ret + "wrong (should be " + hexdig + " actual " + \
             found_sha1.hexdigest() + ")"
 
@@ -300,7 +293,16 @@ def fill_directory(infile, txtfile, contents, firstclust, makedir, start,
         if nlen < 1 or nlen > 40:
             print("Filename length (%i) out of range, skipping file." % nlen)
             continue
-        outname = outname[0:nlen]  # strip trailing 0x00 from filename
+        raw_name = outname[0:nlen]  # strip trailing 0x00 from filename
+        try:
+            outname = raw_name.decode("ascii")
+        except UnicodeDecodeError:
+            print("Non-ASCII filename in archive, skipping file.")
+            continue
+        if ("\x00" in outname or "/" in outname or "\\" in outname or
+                outname in (".", "..") or os.path.isabs(outname)):
+            print("Unsafe filename (%r) in archive, skipping file." % outname)
+            continue
 
         if txtfile is not None:
             if namelen & 0x80 == 0x80:
@@ -323,6 +325,9 @@ def fill_directory(infile, txtfile, contents, firstclust, makedir, start,
                   "(%i), skipping file." % (filelen, clustsize1))
             continue
 
+        if pathind not in paths:
+            print("Invalid parent directory index (%i), skipping file." % pathind)
+            continue
         if pathind != oldpathind:
             # working directory changed
             for _ in range(paths[oldpathind].count("/")):

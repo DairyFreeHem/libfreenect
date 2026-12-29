@@ -239,9 +239,18 @@ FN_INTERNAL int fnusb_list_device_attributes(freenect_context *ctx, struct freen
 
 			// Add item to linked list.
 			struct freenect_device_attributes* current_attr = (struct freenect_device_attributes*)malloc(sizeof(struct freenect_device_attributes));
+			if (!current_attr)
+			{
+				continue;
+			}
 			memset(current_attr, 0, sizeof(*current_attr));
 
 			current_attr->camera_serial = strdup((char*)serial);
+			if (!current_attr->camera_serial)
+			{
+				free(current_attr);
+				continue;
+			}
 			*next_attr = current_attr;
 			next_attr = &(current_attr->next);
 			num_cams++;
@@ -570,6 +579,11 @@ FN_INTERNAL int fnusb_open_subdevices(freenect_device *dev, int index)
 			}
 
 			char* audio_serial = strdup((char*)string_desc);
+			if (!audio_serial) {
+				FN_ERROR("Out of memory duplicating audio serial\n");
+				res = -1;
+				goto failure;
+			}
 
 			FN_SPEW("Uploading firmware to audio device in bootloader state.\n");
 
@@ -602,9 +616,14 @@ FN_INTERNAL int fnusb_open_subdevices(freenect_device *dev, int index)
 			for (loops = 0; loops < 10; loops++)
 			{
 				FN_SPEW("Try %d: Looking for new audio device matching serial %s\n", loops, audio_serial);
-				libusb_device **new_dev_list;
+				libusb_device **new_dev_list = NULL;
 				int dev_index;
 				ssize_t num_new_devs = libusb_get_device_list(ctx->usb.ctx, &new_dev_list);
+				if (num_new_devs < 0)
+				{
+					sleep(1);
+					continue;
+				}
 
 				for (dev_index = 0; dev_index < num_new_devs; ++dev_index)
 				{
@@ -668,6 +687,7 @@ FN_INTERNAL int fnusb_open_subdevices(freenect_device *dev, int index)
 						else
 						{
 							FN_SPEW("Got serial %s, expected serial %s\n", (char*)string_desc, audio_serial);
+							libusb_close(new_dev_handle);
 						}
 					}
 				}
@@ -822,13 +842,26 @@ FN_INTERNAL int fnusb_start_iso(fnusb_dev *dev, fnusb_isoc_stream *strm, fnusb_i
 {
 	freenect_context *ctx = dev->parent->parent;
 
+	if (xfers <= 0 || pkts <= 0 || len <= 0)
+		return -1;
+	size_t pkt_total = (size_t)xfers * (size_t)pkts;
+	if (pkt_total / (size_t)xfers != (size_t)pkts || pkt_total > SIZE_MAX / (size_t)len)
+		return -1;
+
 	strm->parent = dev;
 	strm->cb = cb;
 	strm->num_xfers = xfers;
 	strm->pkts = pkts;
 	strm->len = len;
-	strm->buffer = (uint8_t*)malloc(xfers * pkts * len);
-	strm->xfers = (struct libusb_transfer**)malloc(sizeof(struct libusb_transfer*) * xfers);
+	strm->buffer = (uint8_t*)malloc(pkt_total * (size_t)len);
+	strm->xfers = (struct libusb_transfer**)malloc(sizeof(struct libusb_transfer*) * (size_t)xfers);
+	if (!strm->buffer || !strm->xfers) {
+		free(strm->buffer);
+		free(strm->xfers);
+		strm->buffer = NULL;
+		strm->xfers = NULL;
+		return -1;
+	}
 	strm->dead = 0;
 	strm->dead_xfers = 0;
 

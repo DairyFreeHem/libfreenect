@@ -210,6 +210,9 @@ FREENECTAPI int freenect_close_device(freenect_device *dev)
 	if (dev->usb_cam.dev) {
 		freenect_camera_teardown(dev);
 	}
+	if (dev->usb_audio.dev && dev->audio.running) {
+		freenect_stop_audio(dev);
+	}
 
 	res = fnusb_close_subdevices(dev);
 	if (res < 0) {

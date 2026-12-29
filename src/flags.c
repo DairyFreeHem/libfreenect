@@ -197,8 +197,8 @@ FN_INTERNAL int send_cmd(freenect_device *dev, uint16_t cmd, void *cmdbuf, unsig
 	cam_hdr *chdr = (cam_hdr*)obuf;
 	cam_hdr *rhdr = (cam_hdr*)ibuf;
 
-	if (cmd_len & 1 || cmd_len > (0x400 - sizeof(*chdr))) {
-		FN_ERROR("send_cmd: Invalid command length (0x%x)\n", cmd_len);
+	if (cmd_len & 1 || cmd_len > (0x400 - sizeof(*chdr)) || reply_len < 0) {
+		FN_ERROR("send_cmd: Invalid command/reply length (cmd=0x%x, reply=%d)\n", cmd_len, reply_len);
 		return -1;
 	}
 
@@ -217,15 +217,20 @@ FN_INTERNAL int send_cmd(freenect_device *dev, uint16_t cmd, void *cmdbuf, unsig
 		return res;
 	}
 
+	int retries = 0;
 	do {
 		actual_len = fnusb_control(&dev->usb_cam, 0xc0, 0, 0, 0, ibuf, 0x200);
 		FN_FLOOD("send_cmd: actual length = %d\n", actual_len);
+		if (++retries >= 10000) {
+			FN_ERROR("send_cmd: Input control transfer timed out after %d retries\n", retries);
+			return -1;
+		}
 		usleep(1);
 	} while ((actual_len == 0) || (actual_len == 0x200));
-	FN_SPEW("Control reply: %d\n", res);
+	FN_SPEW("Control reply: %d\n", actual_len);
 	if (actual_len < (int)sizeof(*rhdr)) {
-		FN_ERROR("send_cmd: Input control transfer failed (%d)\n", res);
-		return res;
+		FN_ERROR("send_cmd: Input control transfer failed (%d)\n", actual_len);
+		return actual_len < 0 ? actual_len : -1;
 	}
 	actual_len -= sizeof(*rhdr);
 
@@ -263,7 +268,7 @@ FN_INTERNAL uint16_t read_register(freenect_device *dev, uint16_t reg)
 {
 	freenect_context *ctx = dev->parent;
 
-	uint16_t reply[2];
+	uint16_t reply[2] = {0};
 	uint16_t cmd = fn_le16(reg);
 
 	int res = send_cmd(dev, 0x02, &cmd, 2, reply, 4);
@@ -272,8 +277,11 @@ FN_INTERNAL uint16_t read_register(freenect_device *dev, uint16_t reg)
 		FN_ERROR("read_register: send_cmd() failed: %d\n", res);
 		return UINT16_MAX;
 	}
-	if (res != 4)
+	if (res != 4) {
 		FN_WARNING("read_register: send_cmd() returned %d [%04x %04x], 0000 expected\n", res, reply[0], reply[1]);
+		if (res < 4)
+			return UINT16_MAX;
+	}
 
 	FN_DEBUG("read_register: 0x%04x => 0x%04x\n", reg, reply[1]);
 	return reply[1];
@@ -305,7 +313,7 @@ FN_INTERNAL int write_register(freenect_device *dev, uint16_t reg, uint16_t data
 FN_INTERNAL uint16_t read_cmos_register(freenect_device *dev, uint16_t reg)
 {
 	freenect_context *ctx = dev->parent;
-	uint16_t replybuf[0x200];
+	uint16_t replybuf[0x200] = {0};
 	uint16_t cmdbuf[3];
 
 	cmdbuf[0] = 1;
@@ -313,7 +321,7 @@ FN_INTERNAL uint16_t read_cmos_register(freenect_device *dev, uint16_t reg)
 	cmdbuf[2] = 0;
 
 	int res = send_cmd(dev, 0x95, cmdbuf, 6, replybuf, 6);
-	if (res < 0)
+	if (res < 6)
 	{
 		FN_ERROR("read_cmos_register: send_cmd() returned %d\n", res);
 		return UINT16_MAX;

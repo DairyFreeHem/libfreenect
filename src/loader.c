@@ -31,6 +31,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 
 
 static void dump_bl_cmd(freenect_context* ctx, bootloader_command cmd) {
@@ -126,75 +127,91 @@ FN_INTERNAL int upload_firmware(fnusb_dev* dev, char * filename) {
     freenect_context* ctx = dev->parent->parent;
 	/* Search for firmware file (audios.bin) in the following places:
 	 * $LIBFREENECT_FIRMWARE_PATH
-	 * .
 	 * ${HOME}/.libfreenect
 	 * /usr/local/share/libfreenect
 	 * /usr/share/libfreenect
-     * ./../Resources/ ( for OS X )
+	 * ./../Resources/ ( for OS X )
+	 * . (fallback)
 	 */
     
     //need to add a forward slash
     char fw_filename[1024];
-    sprintf(fw_filename, "/%s", filename);
+    int fn_res = snprintf(fw_filename, sizeof(fw_filename), "/%s", filename);
+    if (fn_res < 0 || (size_t)fn_res >= sizeof(fw_filename)) {
+		FN_ERROR("upload_firmware: firmware filename too long.\n");
+		return -1;
+    }
     
-    int filenamelen = strlen(fw_filename);
+    size_t filenamelen = (size_t)fn_res;
 	int i;
 	int searchpathcount;
 	FILE* fw = NULL;
     
 	for(i = 0, searchpathcount = 6; !fw && i < searchpathcount; i++) {
-		char* fwfile;
+		char* fwfile = NULL;
 		int needs_free = 0;
 		switch(i) {
 			case 0: {
 				char* envpath = getenv("LIBFREENECT_FIRMWARE_PATH");
 				if (!envpath)
 					continue;
-				int pathlen = strlen(envpath);
+				size_t pathlen = strlen(envpath);
 				fwfile = (char *)malloc(pathlen + filenamelen + 1);
-				strcpy(fwfile, envpath);
-				strcat(fwfile, fw_filename);
+				if (!fwfile)
+					continue;
+				memcpy(fwfile, envpath, pathlen);
+				memcpy(fwfile + pathlen, fw_filename, filenamelen + 1);
 				needs_free = 1;
 				}
 				break;
-			case 1:
-				//fwfile = "./audios.bin";
-				fwfile = (char *)malloc(2048);
-                needs_free = 1;
-                sprintf(fwfile, ".%s", fw_filename);
-				break;
-			case 2: {
+			case 1: {
 				// Construct $HOME/.libfreenect/
 				char* home = getenv("HOME");
 				if (!home)
 					continue;
-				int homelen = strlen(home);
-				char* dotfolder = "/.libfreenect";
-				int locallen = strlen(dotfolder);
+				size_t homelen = strlen(home);
+				const char* dotfolder = "/.libfreenect";
+				size_t locallen = strlen(dotfolder);
 				fwfile = (char*)malloc(homelen + locallen + filenamelen + 1);
-				strcpy(fwfile, home);
-				strcat(fwfile, dotfolder);
-				strcat(fwfile, fw_filename);
+				if (!fwfile)
+					continue;
+				memcpy(fwfile, home, homelen);
+				memcpy(fwfile + homelen, dotfolder, locallen);
+				memcpy(fwfile + homelen + locallen, fw_filename, filenamelen + 1);
 				needs_free = 1;
 				}
 				break;
-			case 3:
+			case 2:
 				//fwfile = "/usr/local/share/libfreenect/audios.bin";
                 fwfile = (char *)malloc(2048);
+				if (!fwfile)
+					continue;
                 needs_free = 1;
-                sprintf(fwfile, "/usr/local/share/libfreenect%s", fw_filename);
+                snprintf(fwfile, 2048, "/usr/local/share/libfreenect%s", fw_filename);
 				break;
-			case 4:
+			case 3:
 				//fwfile = "/usr/share/libfreenect/audios.bin";
 				fwfile = (char *)malloc(2048);
+				if (!fwfile)
+					continue;
                 needs_free = 1;
-                sprintf(fwfile, "/usr/share/libfreenect%s", fw_filename);
+                snprintf(fwfile, 2048, "/usr/share/libfreenect%s", fw_filename);
+				break;
+			case 4:
+                //fwfile = "./../Resources/audios.bin"; //default for OS X
+				fwfile = (char *)malloc(2048);
+				if (!fwfile)
+					continue;
+                needs_free = 1;
+                snprintf(fwfile, 2048, "./../Resources%s", fw_filename);
 				break;
 			case 5:
-                //fwfile = "./../Resources/audios.bin"; //default for OS X equivilant to: "./audios.bin";
+				//fwfile = "./audios.bin";
 				fwfile = (char *)malloc(2048);
+				if (!fwfile)
+					continue;
                 needs_free = 1;
-                sprintf(fwfile, "./../Resources%s", fw_filename);
+                snprintf(fwfile, 2048, ".%s", fw_filename);
 				break;
 			default: break;
 		}
@@ -210,23 +227,31 @@ FN_INTERNAL int upload_firmware(fnusb_dev* dev, char * filename) {
 	}
     
     // get the number of bytes of the file
-    fseek(fw , 0, SEEK_END);
-    int fw_num_bytes = ftell(fw);
-    rewind(fw);
-    
-    if( fw_num_bytes <= 0 ){
-		FN_ERROR("upload_firmware: failed to find file with any data.\n");
+    if (fseek(fw, 0, SEEK_END) != 0) {
+		fclose(fw);
 		return -errno;
     }
+    long fw_size = ftell(fw);
+    rewind(fw);
     
-    unsigned char * fw_bytes = (unsigned char *)malloc(fw_num_bytes);
-    int numRead = fread(fw_bytes, 1, fw_num_bytes, fw);
-    fw_num_bytes = numRead; // just in case
-
-    int retVal = upload_firmware_from_memory(dev, fw_bytes, fw_num_bytes);
+    if( fw_size <= 0 || fw_size > (long)INT_MAX ){
+		FN_ERROR("upload_firmware: failed to find file with valid data size.\n");
+		fclose(fw);
+		return -1;
+    }
     
+    unsigned char * fw_bytes = (unsigned char *)malloc((size_t)fw_size);
+    if (!fw_bytes) {
+		FN_ERROR("upload_firmware: out of memory allocating firmware buffer.\n");
+		fclose(fw);
+		return -1;
+    }
+    size_t numRead = fread(fw_bytes, 1, (size_t)fw_size, fw);
     fclose(fw);
     fw = NULL;
+
+    int retVal = upload_firmware_from_memory(dev, fw_bytes, (unsigned int)numRead);
+    free(fw_bytes);
     
     return retVal;
 }
@@ -241,13 +266,13 @@ FN_INTERNAL int upload_firmware_from_memory(fnusb_dev* dev, unsigned char * fw_f
 	int transferred;
     
 	firmware_header fwheader;
-	int read = 0;
-    int bytesLeft = fw_size_in_btyes;
+	uint32_t read = 0;
+    uint32_t bytesLeft = fw_size_in_btyes;
     unsigned char * readPtr = &fw_from_mem[0];
     
-	if (fw_size_in_btyes < sizeof(firmware_header)) {
+	if (!fw_from_mem || fw_size_in_btyes < sizeof(firmware_header)) {
 		FN_ERROR("upload_firmware: firmware image too small, has no header?\n");
-		return -errno;
+		return -1;
 	}
     
     memcpy(&fwheader, readPtr, sizeof(firmware_header));
@@ -271,17 +296,17 @@ FN_INTERNAL int upload_firmware_from_memory(fnusb_dev* dev, unsigned char * fw_f
     
     uint32_t addr = fwheader.base_addr;
 	unsigned char page[0x4000];
-    int readIndex = 0;
-	int total_bytes_sent = 0;
+    size_t readIndex = 0;
+	uint32_t total_bytes_sent = 0;
 	do {
-
-		read = (0x4000 > fwheader.size - total_bytes_sent) ? fwheader.size - total_bytes_sent : 0x4000;
+		uint32_t remaining = (fwheader.size > total_bytes_sent) ? (fwheader.size - total_bytes_sent) : 0;
+		read = (remaining < 0x4000) ? remaining : 0x4000;
         
         // sanity check
         if( read > bytesLeft ){
             read = bytesLeft;
         }
-        if (read <= 0) {
+        if (read == 0) {
             break;
         }
         
@@ -301,24 +326,27 @@ FN_INTERNAL int upload_firmware_from_memory(fnusb_dev* dev, unsigned char * fw_f
 			FN_ERROR("upload_firmware(): Error: res: %d\ttransferred: %d (expected %d)\n",res, transferred, (int)(sizeof(bootcmd)));
 			return -1;
 		}
-		int bytes_sent = 0;
+		uint32_t bytes_sent = 0;
 		while(bytes_sent < read) {
-			int to_send = (read - bytes_sent > 512 ? 512 : read - bytes_sent);
+			int to_send = (read - bytes_sent > 512 ? 512 : (int)(read - bytes_sent));
 			res = fnusb_bulk(dev, 1, &page[bytes_sent], to_send, &transferred);
 			if(res != 0 || transferred != to_send) {
 				FN_ERROR("upload_firmware(): Error: res: %d\ttransferred: %d (expected %d)\n",res, transferred, to_send);
 				return -1;
 			}
-			bytes_sent += to_send;
-			total_bytes_sent += to_send;
+			bytes_sent += (uint32_t)to_send;
+			total_bytes_sent += (uint32_t)to_send;
 		}
 		res = get_reply(dev);
-		addr += (uint32_t)read;
+		if (res != 0) {
+			return -1;
+		}
+		addr += read;
 		dev->parent->audio_tag++;
 	} while (read > 0);
 
 	if (total_bytes_sent != fwheader.size) {
-		FN_ERROR("upload_firmware: firmware image declared %d bytes, but file only contained %d bytes\n", fwheader.size, total_bytes_sent);
+		FN_ERROR("upload_firmware: firmware image declared %u bytes, but file only contained %u bytes\n", fwheader.size, total_bytes_sent);
 		return -1;
 	}
 
@@ -334,6 +362,9 @@ FN_INTERNAL int upload_firmware_from_memory(fnusb_dev* dev, unsigned char * fw_f
 	}
 	res = get_reply(dev);
 	dev->parent->audio_tag++;
+	if (res != 0) {
+		return -1;
+	}
 	FN_INFO("Firmware successfully uploaded and launched.  Device will disconnect and reenumerate.\n");
 	return 0;
 }

@@ -97,27 +97,53 @@ static void *default_depth_back;
 static char *one_line(FILE *fp)
 {
 	int c;
-	int pos = 0;
+	size_t pos = 0;
 	char *out = NULL;
 	for (c = fgetc(fp); !(c == '\n' || c == EOF); c = fgetc(fp))
 	{
-		out = realloc(out, pos + 1);
-		out[pos++] = c;
+		char *tmp = realloc(out, pos + 1);
+		if (!tmp) {
+			free(out);
+			return NULL;
+		}
+		out = tmp;
+		out[pos++] = (char)c;
 	}
 	if (out) {
-		out = realloc(out, pos + 1);
+		char *tmp = realloc(out, pos + 1);
+		if (!tmp) {
+			free(out);
+			return NULL;
+		}
+		out = tmp;
 		out[pos] = '\0';
 	}
 	return out;
 }
 
-static int get_data_size(FILE *fp)
+static long get_data_size(FILE *fp)
 {
-	int orig = ftell(fp);
-	fseek(fp, 0L, SEEK_END);
-	int out = ftell(fp);
+	long orig = ftell(fp);
+	if (orig < 0)
+		return -1;
+	if (fseek(fp, 0L, SEEK_END) != 0)
+		return -1;
+	long out = ftell(fp);
 	fseek(fp, orig, SEEK_SET);
 	return out;
+}
+
+static int is_safe_entry_name(const char *name)
+{
+	if (!name || !*name)
+		return 0;
+	if (name[0] == '/' || name[0] == '\\')
+		return 0;
+	if (strchr(name, '/') != NULL || strchr(name, '\\') != NULL)
+		return 0;
+	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+		return 0;
+	return 1;
 }
 
 static int parse_line(char *type, double *cur_time, unsigned int *timestamp, unsigned int *data_size, char **data)
@@ -127,23 +153,60 @@ static int parse_line(char *type, double *cur_time, unsigned int *timestamp, uns
 		printf("Warning: No more lines in [%s]\n", input_path);
 		return -1;
 	}
-	int file_path_size = strlen(input_path) + strlen(line) + 50;
+	// Strip trailing CR if present
+	size_t line_len = strlen(line);
+	if (line_len > 0 && line[line_len - 1] == '\r')
+		line[line_len - 1] = '\0';
+	if (!is_safe_entry_name(line)) {
+		printf("Error: Unsafe file entry in index [%s]\n", line);
+		free(line);
+		return -1;
+	}
+	if (sscanf(line, "%c-%lf-%u", type, cur_time, timestamp) != 3) {
+		printf("Error: Malformed index line [%s]\n", line);
+		free(line);
+		return -1;
+	}
+	size_t file_path_size = strlen(input_path) + strlen(line) + 50;
 	char *file_path = malloc(file_path_size);
+	if (!file_path) {
+		free(line);
+		return -1;
+	}
 	snprintf(file_path, file_path_size, "%s/%s", input_path, line);
 	// Open file
 	FILE *cur_fp = fopen(file_path, "rb");
 	if (!cur_fp) {
 		printf("Error: Cannot open file [%s]\n", file_path);
+		free(file_path);
+		free(line);
 		exit(1);
 	}
 	// Parse data from file name
 	int ret = 0;
-	*data_size = get_data_size(cur_fp);
-	sscanf(line, "%c-%lf-%u-%*s", type, cur_time, timestamp);
-	*data = malloc(*data_size);
-	if (fread(*data, *data_size, 1, cur_fp) != 1) {
+	long sz = get_data_size(cur_fp);
+	if (sz < 0 || (unsigned long)sz > 64U * 1024U * 1024U) {
+		printf("Error: Invalid file size [%ld]\n", sz);
+		fclose(cur_fp);
+		free(line);
+		free(file_path);
+		return -1;
+	}
+	*data_size = (unsigned int)sz;
+	*data = malloc((size_t)(*data_size) + 1);
+	if (!*data) {
+		fclose(cur_fp);
+		free(line);
+		free(file_path);
+		return -1;
+	}
+	if (*data_size > 0 && fread(*data, *data_size, 1, cur_fp) != 1) {
 		printf("Error: Couldn't read entire file.\n");
+		free(*data);
+		*data = NULL;
 		ret = -1;
+	} else {
+		(*data)[*data_size] = '\0';
 	}
 	fclose(cur_fp);
 	free(line);
@@ -172,13 +235,16 @@ static void close_index()
 	playback_prev_time = 0;
 }
 
-static char *skip_line(char *str)
+static char *skip_line(char *str, size_t data_size, size_t *remaining_out)
 {
-	char *out = strchr(str, '\n');
+	char *out = memchr(str, '\n', data_size);
 	if (!out) {
 		printf("Error: PGM/PPM has incorrect formatting, expected a header on one line followed by a newline\n");
-		exit(1);
+		return NULL;
 	}
+	size_t header_len = (size_t)((out + 1) - str);
+	if (remaining_out)
+		*remaining_out = data_size - header_len;
 	return out + 1;
 }
 
@@ -243,8 +309,14 @@ int freenect_process_events(freenect_context *ctx)
 		case 'd':
 			if (cur_depth_cb && depth_running) {
 				freenect_frame_mode mode = freenect_get_current_depth_mode(fake_dev);
-				void *cur_depth = skip_line(data);
+				size_t remaining = 0;
+				void *cur_depth = skip_line(data, data_size, &remaining);
 				void *depth_buffer = user_depth_buf ? user_depth_buf : default_depth_back;
+				size_t needed = (size_t)mode.width * (size_t)mode.height * sizeof(uint16_t);
+				if (!cur_depth || mode.bytes <= 0 || remaining < (size_t)mode.bytes || remaining < needed) {
+					printf("Error: Truncated depth frame in recording (%zu bytes available)\n", remaining);
+					break;
+				}
 
 				switch (mode.depth_format) {
 				case FREENECT_DEPTH_11BIT:
@@ -266,10 +338,18 @@ int freenect_process_events(freenect_context *ctx)
 			break;
 		case 'r':
 			if (cur_video_cb && rgb_running) {
-				void *cur_video = skip_line(data);
+				size_t remaining = 0;
+				void *cur_video = skip_line(data, data_size, &remaining);
 				void *video_buffer = user_video_buf ? user_video_buf : default_video_back;
 
 				freenect_frame_mode mode = freenect_get_current_video_mode(fake_dev);
+				size_t needed = (mode.video_format == FREENECT_VIDEO_YUV_RAW)
+					? ((size_t)mode.width * (size_t)mode.height * 3)
+					: (size_t)mode.bytes;
+				if (!cur_video || mode.bytes <= 0 || remaining < needed) {
+					printf("Error: Truncated video frame in recording (%zu bytes available, need %zu)\n", remaining, needed);
+					break;
+				}
 
 				switch (mode.video_format) {
 				case FREENECT_VIDEO_RGB:
@@ -487,6 +567,10 @@ static void read_device_info(freenect_device *dev)
 	JSON_Object *reg_info = json_object_get_object(json_object(js), "reg_info");
 	JSON_Object *pad_info = json_object_get_object(reg_info, "pad_info");
 	JSON_Object *zp_info = json_object_get_object(reg_info, "zero_plane_info");
+	if (!reg_info || !pad_info || !zp_info) {
+		json_value_free(js);
+		return;
+	}
 
 	dev->registration.reg_info.ax = json_object_get_number(reg_info, "ax");
 	dev->registration.reg_info.bx = json_object_get_number(reg_info, "bx");

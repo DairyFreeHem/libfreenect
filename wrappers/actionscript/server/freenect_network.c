@@ -26,7 +26,7 @@
 
 #include "freenect_network.h"
 
-int data_child;
+int data_child = -1;
 int closing = 0;
 #ifdef WIN32
 	struct addrinfo si_data;
@@ -79,12 +79,17 @@ void freenect_network_read(char *buff, int *len){
 // Send Message with two bytes as metadata and pkg len as the 3rd byte
 int freenect_network_sendMessage(int first, int second, unsigned char *data, int len) {
 	int n;
-	int m_len = 1 + 1 + sizeof(int);
-	unsigned char *msg = (unsigned char*) malloc(m_len + len);
+	int m_len = 1 + 1 + (int)sizeof(int);
+	if (len < 0 || (!data && len > 0))
+		return -1;
+	unsigned char *msg = (unsigned char*) malloc((size_t)m_len + (size_t)len);
+	if (!msg)
+		return -1;
 	memcpy(msg, &first, 1);
 	memcpy(msg + 1, &second, 1);
 	memcpy(msg + 2, &len, sizeof(int));
-	memcpy(msg + m_len, data, len);
+	if (len > 0)
+		memcpy(msg + m_len, data, (size_t)len);
 	#ifdef WIN32
 	n = send(data_client_socket, (char*)msg, m_len + len, 0);
 	#else
@@ -104,6 +109,10 @@ void freenect_network_wait()
 
 	printf("### Wait client\n");
 	#ifdef _WIN32 //Wait for connection (Winsock)
+		if (data_client_socket != INVALID_SOCKET) {
+			closesocket(data_client_socket);
+			data_client_socket = INVALID_SOCKET;
+		}
 		data_client_socket = accept(data_socket, NULL, NULL);
 		if (data_client_socket == INVALID_SOCKET) {
 			if(!closing) printf("Error on accept() for data, exit data thread. %d\n", WSAGetLastError());
@@ -111,6 +120,10 @@ void freenect_network_wait()
 			WSACleanup();
 		}
 	#else //Wait for connection (UNIX)
+		if (data_child >= 0) {
+			close(data_child);
+			data_child = -1;
+		}
 		data_child = accept(s_data, (struct sockaddr *)&childaddr, (unsigned int *)&childlen);
 		if ( data_child < 0 )
 		{
@@ -127,9 +140,17 @@ void freenect_network_close()
 {
 	closing = 1;
 #ifdef _WIN32
-	if ( data_socket != INVALID_SOCKET )
+	if ( data_client_socket != INVALID_SOCKET ) {
+		closesocket(data_client_socket);
+		data_client_socket = INVALID_SOCKET;
+	}
+	if ( data_socket != INVALID_SOCKET ) {
 		closesocket(data_socket);
+		data_socket = INVALID_SOCKET;
+	}
 #else
+	if ( data_child >= 0 )
+		close(data_child), data_child = -1;
 	if ( s_data != -1 )
 		close(s_data), s_data = -1;
 #endif
@@ -144,9 +165,8 @@ int freenect_network_initSocket(struct addrinfo si_type, PCSTR conf_port, SOCKET
 	si_type.ai_family = AF_INET;
 	si_type.ai_socktype = SOCK_STREAM;
 	si_type.ai_protocol = IPPROTO_TCP;
-	si_type.ai_flags = AI_PASSIVE;
 
-	iResult = getaddrinfo(NULL, conf_port, &si_type, &result);
+	iResult = getaddrinfo("127.0.0.1", conf_port, &si_type, &result);
 	if (iResult != 0) {
 		printf("Socket: getaddrinfo failed: %d\n", iResult);
 		WSACleanup();

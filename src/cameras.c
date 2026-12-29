@@ -228,7 +228,7 @@ static int stream_process(freenect_context *ctx, packet_stream *strm, uint8_t *p
 	return got_frame_size;
 }
 
-static void stream_init(freenect_context *ctx, packet_stream *strm, int rlen, int plen)
+static int stream_init(freenect_context *ctx, packet_stream *strm, int rlen, int plen)
 {
 	strm->valid_frames = 0;
 	strm->synced = 0;
@@ -238,6 +238,8 @@ static void stream_init(freenect_context *ctx, packet_stream *strm, int rlen, in
 		strm->proc_buf = strm->usr_buf;
 	} else {
 		strm->lib_buf = malloc(plen);
+		if (!strm->lib_buf)
+			return -1;
 		strm->proc_buf = strm->lib_buf;
 	}
 
@@ -248,6 +250,13 @@ static void stream_init(freenect_context *ctx, packet_stream *strm, int rlen, in
 	} else {
 		strm->split_bufs = 1;
 		strm->raw_buf = (uint8_t*)malloc(rlen);
+		if (!strm->raw_buf) {
+			free(strm->lib_buf);
+			strm->lib_buf = NULL;
+			strm->proc_buf = NULL;
+			strm->split_bufs = 0;
+			return -1;
+		}
 		strm->frame_size = rlen;
 	}
 
@@ -255,6 +264,7 @@ static void stream_init(freenect_context *ctx, packet_stream *strm, int rlen, in
 	if (strm->last_pkt_size == 0)
 		strm->last_pkt_size = strm->pkt_size;
 	strm->pkts_per_frame = (strm->frame_size + strm->pkt_size - 1) / strm->pkt_size;
+	return 0;
 }
 
 static void stream_freebufs(freenect_context *ctx, packet_stream *strm)
@@ -852,16 +862,20 @@ int freenect_start_depth(freenect_device *dev)
 	switch (dev->depth_format) {
 		case FREENECT_DEPTH_REGISTERED:
 		case FREENECT_DEPTH_MM:
-			freenect_init_registration(dev);
+			if (freenect_init_registration(dev) < 0)
+				return -1;
 		case FREENECT_DEPTH_11BIT:
-			stream_init(ctx, &dev->depth, freenect_find_depth_mode(dev->depth_resolution, FREENECT_DEPTH_11BIT_PACKED).bytes, freenect_find_depth_mode(dev->depth_resolution, FREENECT_DEPTH_11BIT).bytes);
+			if (stream_init(ctx, &dev->depth, freenect_find_depth_mode(dev->depth_resolution, FREENECT_DEPTH_11BIT_PACKED).bytes, freenect_find_depth_mode(dev->depth_resolution, FREENECT_DEPTH_11BIT).bytes) < 0)
+				return -1;
 			break;
 		case FREENECT_DEPTH_10BIT:
-			stream_init(ctx, &dev->depth, freenect_find_depth_mode(dev->depth_resolution, FREENECT_DEPTH_10BIT_PACKED).bytes, freenect_find_depth_mode(dev->depth_resolution, FREENECT_DEPTH_10BIT).bytes);
+			if (stream_init(ctx, &dev->depth, freenect_find_depth_mode(dev->depth_resolution, FREENECT_DEPTH_10BIT_PACKED).bytes, freenect_find_depth_mode(dev->depth_resolution, FREENECT_DEPTH_10BIT).bytes) < 0)
+				return -1;
 			break;
 		case FREENECT_DEPTH_11BIT_PACKED:
 		case FREENECT_DEPTH_10BIT_PACKED:
-			stream_init(ctx, &dev->depth, 0, freenect_find_depth_mode(dev->depth_resolution, dev->depth_format).bytes);
+			if (stream_init(ctx, &dev->depth, 0, freenect_find_depth_mode(dev->depth_resolution, dev->depth_format).bytes) < 0)
+				return -1;
 			break;
 		default:
 			FN_ERROR("freenect_start_depth() called with invalid depth format %d\n", dev->depth_format);
@@ -874,8 +888,10 @@ int freenect_start_depth(freenect_device *dev)
 	FN_INFO("[Stream 70] Negotiated packet size %d\n", packet_size);
 
 	int res = fnusb_start_iso(&dev->usb_cam, &dev->depth_isoc, depth_process, depth_endpoint, NUM_XFERS, PKTS_PER_XFER, packet_size);
-	if (res < 0)
+	if (res < 0) {
+		stream_freebufs(ctx, &dev->depth);
 		return res;
+	}
 
 	write_register(dev, 0x105, 0x00); // Disable auto-cycle of projector
 	write_register(dev, 0x06, 0x00); // reset depth stream
@@ -992,31 +1008,34 @@ int freenect_start_video(freenect_device *dev)
 	}
 
 	freenect_frame_mode frame_mode = freenect_get_current_video_mode(dev);
+	int init_res = 0;
 	switch (dev->video_format) {
 		case FREENECT_VIDEO_RGB:
-			stream_init(ctx, &dev->video, freenect_find_video_mode(dev->video_resolution, FREENECT_VIDEO_BAYER).bytes, frame_mode.bytes);
+			init_res = stream_init(ctx, &dev->video, freenect_find_video_mode(dev->video_resolution, FREENECT_VIDEO_BAYER).bytes, frame_mode.bytes);
 			break;
 		case FREENECT_VIDEO_BAYER:
-			stream_init(ctx, &dev->video, 0, frame_mode.bytes);
+			init_res = stream_init(ctx, &dev->video, 0, frame_mode.bytes);
 			break;
 		case FREENECT_VIDEO_IR_8BIT:
-			stream_init(ctx, &dev->video, freenect_find_video_mode(dev->video_resolution, FREENECT_VIDEO_IR_10BIT_PACKED).bytes, frame_mode.bytes);
+			init_res = stream_init(ctx, &dev->video, freenect_find_video_mode(dev->video_resolution, FREENECT_VIDEO_IR_10BIT_PACKED).bytes, frame_mode.bytes);
 			break;
 		case FREENECT_VIDEO_IR_10BIT:
-			stream_init(ctx, &dev->video, freenect_find_video_mode(dev->video_resolution, FREENECT_VIDEO_IR_10BIT_PACKED).bytes, frame_mode.bytes);
+			init_res = stream_init(ctx, &dev->video, freenect_find_video_mode(dev->video_resolution, FREENECT_VIDEO_IR_10BIT_PACKED).bytes, frame_mode.bytes);
 			break;
 		case FREENECT_VIDEO_IR_10BIT_PACKED:
-			stream_init(ctx, &dev->video, 0, frame_mode.bytes);
+			init_res = stream_init(ctx, &dev->video, 0, frame_mode.bytes);
 			break;
 		case FREENECT_VIDEO_YUV_RGB:
-			stream_init(ctx, &dev->video, freenect_find_video_mode(dev->video_resolution, FREENECT_VIDEO_YUV_RAW).bytes, frame_mode.bytes);
+			init_res = stream_init(ctx, &dev->video, freenect_find_video_mode(dev->video_resolution, FREENECT_VIDEO_YUV_RAW).bytes, frame_mode.bytes);
 			break;
 		case FREENECT_VIDEO_YUV_RAW:
-			stream_init(ctx, &dev->video, 0, frame_mode.bytes);
+			init_res = stream_init(ctx, &dev->video, 0, frame_mode.bytes);
 			break;
 		case FREENECT_VIDEO_DUMMY: // Silence compiler
 			break;
 	}
+	if (init_res < 0)
+		return init_res;
 
 	const unsigned char video_endpoint = 0x81;
 	int packet_size = fnusb_get_max_iso_packet_size(&dev->usb_cam, video_endpoint, VIDEO_PKTBUF);
@@ -1024,8 +1043,10 @@ int freenect_start_video(freenect_device *dev)
 	FN_INFO("[Stream 80] Negotiated packet size %d\n", packet_size);
 
 	int res = fnusb_start_iso(&dev->usb_cam, &dev->video_isoc, video_process, video_endpoint, NUM_XFERS, PKTS_PER_XFER, packet_size);
-	if (res < 0)
+	if (res < 0) {
+		stream_freebufs(ctx, &dev->video);
 		return res;
+	}
 
 	write_register(dev, mode_reg, mode_value);
 	write_register(dev, res_reg, res_value);
@@ -1276,20 +1297,22 @@ FN_INTERNAL int freenect_camera_teardown(freenect_device *dev)
 {
 	freenect_context *ctx = dev->parent;
 	int res = 0;
+	int ret = 0;
 	if (dev->depth.running) {
 		res = freenect_stop_depth(dev);
 		if (res < 0) {
 			FN_ERROR("freenect_camera_teardown(): Failed to stop depth camera\n");
+			ret = res;
 		}
-		return res;
 	}
 	if (dev->video.running) {
 		res = freenect_stop_video(dev);
 		if (res < 0) {
 			FN_ERROR("freenect_camera_teardown(): Failed to stop video camera\n");
+			if (ret == 0)
+				ret = res;
 		}
-		return res;
 	}
 	freenect_destroy_registration(&(dev->registration));
-	return 0;
+	return ret;
 }

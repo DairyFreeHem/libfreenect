@@ -149,7 +149,7 @@ void sendDepth(){
 		}
 	}
 	if(_depth_compression != 0) {
-		unsigned char *compressed_buff = (unsigned char *)malloc(AS3_BITMAPDATA_LEN);
+		unsigned char *compressed_buff = NULL;
 		unsigned long len = 0;
 		RGB_2_JPEG(buf_depth, &compressed_buff, &len, _depth_compression);
 		n = freenect_network_sendMessage(0, 0, compressed_buff, (int)len);
@@ -228,7 +228,7 @@ void sendVideo(){
 		}
 	}
 	if(_video_compression != 0) {
-		unsigned char *compressed_buff = (unsigned char *)malloc(AS3_BITMAPDATA_LEN);
+		unsigned char *compressed_buff = NULL;
 		unsigned long len = 0;
 		RGB_2_JPEG(buf_rgb, &compressed_buff, &len, _video_compression);
 		n = freenect_network_sendMessage(0, 2, compressed_buff, (int)len);
@@ -271,10 +271,15 @@ void sendAccelerometers() {
 //Connection protocol handler
 void *connection_handler(void *arg) {
 	int value;
-	int len = 8*10;
-	char *buff = (char*)malloc(len); //Command buffer
+	const int buf_size = 8*10;
+	char *buff = (char*)malloc(buf_size); //Command buffer
+	if (!buff) {
+		client_connected = 0;
+		return NULL;
+	}
 	//send_policy_file(data_child);
 	while(client_connected) {
+		int len = buf_size;
 		freenect_network_read(buff, &len);
 		//If command length is multiple of 6
 		if(len > 0 && len % 6 == 0){
@@ -338,6 +343,7 @@ void *connection_handler(void *arg) {
 			client_connected = 0;
 		}
 	}
+	free(buff);
 	if(!die) {
 		printf("Disconecting client...\n");
 		freenect_network_wait();
@@ -359,11 +365,13 @@ void server_connected(){
 
 //Called when C-c or C-z is pressed
 #ifdef _WIN32
-void clean_exit(int){
+void clean_exit(int sig){
+	(void)sig;
 	die = 1;
 }
 #else
-void clean_exit(){
+void clean_exit(int sig){
+	(void)sig;
 	printf("clean exit called\n");
 	die = 1;
 	freenect_network_close();
@@ -383,10 +391,6 @@ int main(int argc, char **argv)
   	if (signal (SIGTSTP, clean_exit) == SIG_IGN)
     	signal (SIGTSTP, SIG_IGN);
 	#endif
-	//Alloc memory for video and depth frames
-	buf_depth_temp = malloc(FREENECT_DEPTH_11BIT);
-	buf_rgb_temp = malloc(FREENECT_VIDEO_RGB);
-	
 	//Initialize network socket
 	if ( freenect_network_init(server_connected) < 0 )
 		die = 1;
@@ -396,8 +400,6 @@ int main(int argc, char **argv)
 		sleep(2);
 
 	//making a clean exit
-	free(buf_depth_temp);
-	free(buf_rgb_temp);
 	//device off led status
 	freenect_sync_set_led((freenect_led_options) 0, 0);
 	freenect_sync_stop();
