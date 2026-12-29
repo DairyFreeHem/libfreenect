@@ -15,13 +15,13 @@ else()
   find_package(Python${Python_BUILD_VERSION} REQUIRED COMPONENTS Interpreter Development)
 endif()
 
-find_program(CYTHON_EXECUTABLE cython)
+find_program(CYTHON_EXECUTABLE cython REQUIRED)
 
 # Figure out installation path
 # CMake populates this var automatically but we need to specify prefix
 execute_process(COMMAND
   ${Python${Python_BUILD_VERSION}_EXECUTABLE}
-    -c "from distutils.sysconfig import get_python_lib; print(get_python_lib(plat_specific=False, standard_lib=False, prefix='${CMAKE_INSTALL_PREFIX}'))"
+    -c "import sysconfig; print(sysconfig.get_path('platlib', vars={'base': '${CMAKE_INSTALL_PREFIX}', 'platbase': '${CMAKE_INSTALL_PREFIX}'}))"
   OUTPUT_VARIABLE Python${Python_BUILD_VERSION}_SITELIB OUTPUT_STRIP_TRAILING_WHITESPACE)
 
 # Figure out numpy include path
@@ -36,7 +36,11 @@ execute_process(COMMAND
 # todo: eventually drop support for cython 0.x.x
 execute_process(COMMAND
   ${CYTHON_EXECUTABLE} --version
-  ERROR_VARIABLE CYTHON_VERSION_OUTPUT ERROR_STRIP_TRAILING_WHITESPACE)
+  OUTPUT_VARIABLE CYTHON_VERSION_STDOUT
+  ERROR_VARIABLE CYTHON_VERSION_STDERR
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_STRIP_TRAILING_WHITESPACE)
+set(CYTHON_VERSION_OUTPUT "${CYTHON_VERSION_STDOUT}${CYTHON_VERSION_STDERR}")
 string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" CYTHON_VERSION "${CYTHON_VERSION_OUTPUT}")
 string(REGEX MATCHALL "[0-9]+" CYTHON_VERSION_COMPONENTS "${CYTHON_VERSION}")
 list(GET CYTHON_VERSION_COMPONENTS 0 CYTHON_VERSION_MAJOR)

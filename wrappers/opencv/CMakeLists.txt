@@ -1,13 +1,19 @@
 ######################################################################################
 # OpenCV Interface
 ######################################################################################
-find_package(OpenCV REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc highgui)
+include_directories (${OpenCV_INCLUDE_DIRS} ../c_sync)
+
 add_library (freenect_cv SHARED libfreenect_cv.cpp)
 set_target_properties (freenect_cv PROPERTIES
   VERSION ${PROJECT_VER}
   SOVERSION ${PROJECT_APIVER})
 
-include_directories (../c_sync)
+if (OpenCV_VERSION_MAJOR GREATER_EQUAL 5)
+  target_compile_features (freenect_cv PUBLIC cxx_std_17)
+elseif (OpenCV_VERSION_MAJOR GREATER_EQUAL 4)
+  target_compile_features (freenect_cv PUBLIC cxx_std_11)
+endif()
 
 target_link_libraries (freenect_cv freenect_sync ${OpenCV_LIBS})
 

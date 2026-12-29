@@ -39,8 +39,9 @@ OniStatus ColorStream::setVideoMode(OniVideoMode requested_mode)
   freenect_resolution resolution = matched_mode_iter->second.second;
 
   try { device->setVideoFormat(format, resolution); }
-  catch (std::runtime_error e)
+  catch (const std::runtime_error& e)
   {
+    (void)e;
     LogError("Format " + to_string(format) + " and resolution " + to_string(resolution) + " combination not supported by libfreenect");
     return ONI_STATUS_NOT_SUPPORTED;
   }

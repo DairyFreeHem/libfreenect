@@ -249,9 +249,9 @@ namespace FreenectDriver
         WriteMessage("Found device " + uri);
 
         OniDeviceInfo info;
-        strncpy(info.uri, uri.c_str(), ONI_MAX_STR);
-        strncpy(info.vendor, "Microsoft", ONI_MAX_STR);
-        strncpy(info.name, "Kinect", ONI_MAX_STR);
+        snprintf(info.uri, ONI_MAX_STR, "%s", uri.c_str());
+        snprintf(info.vendor, ONI_MAX_STR, "%s", "Microsoft");
+        snprintf(info.name, ONI_MAX_STR, "%s", "Kinect");
         devices[info] = NULL;        
 
         freenect_device* dev;

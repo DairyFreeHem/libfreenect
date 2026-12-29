@@ -2,7 +2,7 @@
 # OpenNI2-FreenectDriver
 ######################################################################################
 
-cmake_minimum_required(VERSION 3.8.2)
+cmake_minimum_required(VERSION 3.8.2...3.12)
 
 file(GLOB HEADERS src/*.hpp src/*.h)
 file(GLOB SOURCES src/*.cpp)

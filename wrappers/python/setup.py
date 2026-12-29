@@ -1,6 +1,9 @@
 #!/usr/bin/env python
-from distutils.core import setup
-from distutils.extension import Extension
+try:
+    from setuptools import setup, Extension
+except ImportError:
+    from distutils.core import setup
+    from distutils.extension import Extension
 import re
 import numpy as np
 
@@ -21,11 +24,12 @@ def get_cython_version():
     except AttributeError:
         version = Cython.Compiler.Main.version
 
-    match = re.search('^([0-9]+)\.([0-9]+)', version)
+    match = re.search(r'^([0-9]+)\.([0-9]+)', version)
     try:
         return [int(g) for g in match.groups()]
     except AttributeError:
         raise ImportError
+
 
 # Only use Cython if it is available, else just use the pre-generated files
 try:
@@ -33,8 +37,11 @@ try:
     # Requires Cython version 0.13 and up
     if cython_version[0] == 0 and cython_version[1] < 13:
         raise ImportError
-    from Cython.Distutils import build_ext
-    source_ext = '.pyx'
+    try:
+        from Cython.Build import build_ext
+    except ImportError:
+        from Cython.Distutils import build_ext
+    source_ext = '.cython0.pyx' if cython_version[0] == 0 else '.pyx'
     cmdclass = {'build_ext': build_ext}
 except ImportError:
     source_ext = '.c'

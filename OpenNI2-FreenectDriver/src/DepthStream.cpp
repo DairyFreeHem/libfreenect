@@ -38,8 +38,9 @@ OniStatus DepthStream::setVideoMode(OniVideoMode requested_mode)
     format = FREENECT_DEPTH_REGISTERED;
 
   try { device->setDepthFormat(format, resolution); }
-  catch (std::runtime_error e)
+  catch (const std::runtime_error& e)
   {
+    (void)e;
     LogError("Format " + to_string(format) + " and resolution " + to_string(resolution) + " combination not supported by libfreenect");
     if (image_registration_mode == ONI_IMAGE_REGISTRATION_DEPTH_TO_COLOR)
     {
